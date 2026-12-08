@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { webcrypto } from 'node:crypto';
-import { validateCallback, authorize, finishAuthorization, api, disconnect } from '../dist/spotify.js';
+import { validateCallback, authorize, finishAuthorization, api, disconnect, readSnapshots, captureRankings } from '../dist/spotify.js';
 const clientId = 'a'.repeat(32);
 class Storage { data = new Map(); getItem(k) { return this.data.get(k) ?? null; } setItem(k, v) { this.data.set(k, String(v)); } removeItem(k) { this.data.delete(k); } }
 function browser() {
@@ -55,4 +55,17 @@ test('parallel ranking requests share one token refresh', async () => {
   };
   await Promise.all([api('me/top/artists'), api('me/top/tracks')]);
   assert.equal(refreshes, 1);
+});
+test('snapshot loading tolerates malformed storage without losing valid saved rankings', () => {
+  browser(); localStorage.setItem('wg-snapshots', 'not json'); assert.deepEqual(readSnapshots(), []);
+  const valid = { date: '2026-12-08T12:00:00Z', timeRange: 'short_term', artists: [{ id: 'A', name: 'Artist' }], tracks: [] };
+  localStorage.setItem('wg-snapshots', JSON.stringify([valid, { ...valid, artists: null }, { ...valid, date: 1 }]));
+  assert.deepEqual(readSnapshots(), [valid]);
+});
+test('fresh Spotify data remains available when persistent storage cannot save the snapshot', async () => {
+  browser(); sessionStorage.setItem('wg-token', JSON.stringify({ access_token: 'test', expires: Date.now() + 3600000 }));
+  globalThis.fetch = async () => ({ ok: true, json: async () => ({ items: [] }) });
+  localStorage.setItem = () => { throw new Error('Storage full'); };
+  const result = await captureRankings('short_term');
+  assert.equal(result.timeRange, 'short_term'); assert.equal(result.savedLocally, false); assert.deepEqual(result.artists, []);
 });

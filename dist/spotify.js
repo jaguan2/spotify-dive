@@ -33,7 +33,13 @@ export async function finishAuthorization() {
   sessionStorage.setItem('wg-token', JSON.stringify({ ...result, clientId: pending.clientId, expires: Date.now() + result.expires_in * 1000 }));
   return true;
 }
-export function isConnected() { return Boolean(sessionStorage.getItem('wg-token')); }
+export function isConnected() { try { return Boolean(sessionStorage.getItem('wg-token')); } catch { return false; } }
+export function readSnapshots() {
+  try {
+    const saved = JSON.parse(localStorage.getItem('wg-snapshots') || '[]');
+    return Array.isArray(saved) ? saved.filter(s => s && typeof s.date === 'string' && Number.isFinite(Date.parse(s.date)) && ['short_term', 'medium_term', 'long_term'].includes(s.timeRange) && ['artists', 'tracks'].every(key => Array.isArray(s[key]) && s[key].every(item => item && typeof item.id === 'string' && typeof item.name === 'string'))) : [];
+  } catch { return []; }
+}
 export function disconnect() { sessionStorage.removeItem('wg-token'); sessionStorage.removeItem('wg-pending'); localStorage.removeItem('wg-snapshots'); }
 let refreshInFlight;
 export async function api(path, retried = false) {
@@ -64,7 +70,8 @@ export async function api(path, retried = false) {
 export async function captureRankings(timeRange) {
   const [artists, tracks] = await Promise.all([api(`me/top/artists?limit=50&time_range=${timeRange}`), api(`me/top/tracks?limit=50&time_range=${timeRange}`)]);
   const snapshot = { date: new Date().toISOString(), timeRange, artists: artists.items.map(a => ({ id: a.id, name: a.name, url: a.external_urls?.spotify })), tracks: tracks.items.map(t => ({ id: t.id, name: t.name, artist: t.artists.map(a => a.name).join(', '), url: t.external_urls?.spotify })) };
-  const saved = JSON.parse(localStorage.getItem('wg-snapshots') || '[]').filter(s => !(s.date.slice(0, 10) === snapshot.date.slice(0, 10) && s.timeRange === timeRange));
-  localStorage.setItem('wg-snapshots', JSON.stringify([...saved, snapshot].slice(-365)));
+  const saved = readSnapshots().filter(s => !(s.date.slice(0, 10) === snapshot.date.slice(0, 10) && s.timeRange === timeRange));
+  try { localStorage.setItem('wg-snapshots', JSON.stringify([...saved, snapshot].slice(-365))); snapshot.savedLocally = true; }
+  catch { snapshot.savedLocally = false; }
   return snapshot;
 }

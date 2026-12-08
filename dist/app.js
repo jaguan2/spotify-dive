@@ -1,5 +1,6 @@
 import { makeFrames, demoEvents, DEMO_GENRES, validateGenreMap } from './core.js';
-import { authorize, finishAuthorization, redirectUri, isConnected, disconnect, captureRankings } from './spotify.js';
+import { authorize, finishAuthorization, redirectUri, isConnected, disconnect, captureRankings, readSnapshots } from './spotify.js';
+import { chooseSource, snapshotPair, rankingRows, windowLabels, initialWindow } from './view-model.js';
 
 const $ = id => document.getElementById(id);
 const integer = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
@@ -7,7 +8,10 @@ const decimal = new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 });
 const monthFormat = new Intl.DateTimeFormat('en-US', { month: 'short', year: 'numeric', timeZone: 'UTC' });
 const dayFormat = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
 const colors = ['#a9c96b', '#9f8acb', '#6eaaa1', '#e3aa79', '#9cadde', '#d192aa', '#c3b75d', '#77ad88', '#b5a2c4', '#8bb6bf', '#dc9276', '#88a493'];
-let events = demoEvents(), savedEvents = [], userGenres = {}, source = 'demo';
+let events = [], savedEvents = [], userGenres = {}, source = 'spotify';
+let snapshots = readSnapshots(), spotifyLoading = false;
+let preferredWindow; try { preferredWindow = localStorage.getItem('wg-window'); } catch {}
+$('time-range').value = initialWindow(snapshots, preferredWindow);
 let frames = [], dimension = 'artists', metric = 'minutes', progress = 1, playing = false, lastTick = 0, animation = 0, exporting = false;
 const canvas = $('chart');
 const formatValue = value => (value < 10 && (metric === 'minutes' || dimension === 'genres') ? decimal : integer).format(value);
@@ -32,19 +36,25 @@ function setProgress(value, updateTable = true) {
 }
 function update() {
   stop();
+  if (source === 'spotify') { renderSpotify(); return; }
   try {
     if (!$('start').value || !$('end').value) return;
     const start = Date.parse($('start').value + 'T00:00:00Z');
     const end = Date.parse($('end').value + 'T23:59:59.999Z');
     frames = makeFrames(events, { dimension, metric, mode: $('mode').value, start, end, genres: source === 'demo' ? DEMO_GENRES : userGenres, includePrivate: $('private').checked });
     const selected = selectedEvents();
+    $('summary-stats').hidden = false;
+    $('summary-stats').dataset.source = source;
+    $('stat-label-one').textContent = 'Listening time'; $('stat-unit-one').textContent = 'minutes';
+    $('stat-label-two').textContent = 'Artists'; $('stat-unit-two').textContent = 'distinct artists';
+    $('stat-label-three').textContent = 'Date range';
     $('minutes').textContent = integer.format(selected.reduce((sum, e) => sum + e.ms / 60000, 0));
     $('artists').textContent = integer.format(new Set(selected.map(e => e.artist)).size);
     $('period').textContent = `${monthFormat.format(start)} – ${monthFormat.format(end)}`;
     $('event-count').textContent = `${integer.format(selected.length)} listening events`;
     $('first-date').textContent = monthFormat.format(start).toUpperCase();
     $('last-date').textContent = monthFormat.format(end).toUpperCase();
-    $('chart-title').textContent = { artists: 'Artists on repeat', tracks: 'Tracks that stayed', genres: 'Your shifting sound' }[dimension];
+    $('chart-title').textContent = { artists: 'Top artists', tracks: 'Top tracks', genres: 'Genres' }[dimension];
     let note = `${source === 'demo' ? 'Synthetic sample data' : 'Imported history'} · Monthly frames · UTC`;
     if (metric === 'plays') note += ' · Plays > 30 sec';
     if (dimension === 'genres') {
@@ -61,11 +71,29 @@ function update() {
     setProgress(1);
   } catch (error) { notify(error.message, true); }
 }
-function useSource(next) {
+function updateConnection() { $('connect-top').textContent = isConnected() ? 'Spotify connected' : 'Connect Spotify'; }
+function updateTabs() {
+  for (const item of document.querySelectorAll('[data-dimension]')) {
+    const active = item.dataset.dimension === dimension;
+    item.classList.toggle('active', active); item.setAttribute('aria-pressed', active);
+    item.disabled = source === 'spotify' && item.dataset.dimension === 'genres';
+    item.title = item.disabled ? 'Genres require imported listening history and a genre mapping.' : '';
+  }
+}
+function useSource(next, { refresh = true, remember = true } = {}) {
+  stop();
   source = next;
+  $('data-source').value = source;
+  if (remember) { try { localStorage.setItem('wg-source', source); } catch {} }
+  $('notice').hidden = true;
+  const history = source !== 'spotify';
+  $('spotify-panel').hidden = history; $('history-panel').hidden = !history; $('history-table').hidden = !history; $('genre-map').hidden = !history;
+  if (!history && dimension === 'genres') dimension = 'artists';
+  updateTabs(); updateConnection();
+  $('data-help').textContent = source === 'spotify' ? 'Your top artists and tracks from Spotify.' : source === 'demo' ? 'Sample listening history. Choose Spotify or import JSON for your own data.' : 'Listening totals and changes over time from your imported files.';
+  $('history-description').textContent = source === 'demo' ? 'Sample data · Not your Spotify listening' : 'Your imported listening history';
+  if (!history) { renderSpotify(); if (refresh && isConnected()) refreshSpotify(); return; }
   events = source === 'demo' ? demoEvents() : savedEvents;
-  $('source-status').replaceChildren(document.createTextNode(source === 'demo' ? 'Sample data' : 'Your imported history'));
-  $('data-help').textContent = source === 'demo' ? 'You’re exploring a made-up listening history. Connect Spotify for your current favorites, or import JSON to replay your own eras.' : 'Your imported listening history stays on this device. Add newer files at any time to extend your timeline.';
   if (events.length) { $('start').value = utcDate(events[0].time); $('end').value = utcDate(events.at(-1).time); }
   update();
 }
@@ -82,7 +110,9 @@ function draw(target, position) {
   const ratio = target === canvas ? Math.min(devicePixelRatio || 1, 2) : 1;
   if (target.width !== Math.round(width * ratio) || target.height !== Math.round(height * ratio)) { target.width = Math.round(width * ratio); target.height = Math.round(height * ratio); }
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-  ctx.fillStyle = '#eef1e9'; ctx.fillRect(0, 0, width, height);
+  const style = getComputedStyle(document.documentElement);
+  const palette = { background: style.getPropertyValue('--surface').trim(), text: style.getPropertyValue('--text').trim(), muted: style.getPropertyValue('--muted').trim(), grid: style.getPropertyValue('--chart-grid').trim(), label: style.getPropertyValue('--chart-label').trim() };
+  ctx.fillStyle = palette.background; ctx.fillRect(0, 0, width, height);
   if (!frames.length) return;
   const mobile = width < 500;
   const count = mobile ? 8 : 10;
@@ -100,15 +130,15 @@ function draw(target, position) {
   const ids = new Set([...before.items.slice(0, count).map(x => x.id), ...after.items.slice(0, count).map(x => x.id)]);
   const max = Math.max(1, (before.items[0]?.value || 0) * (1 - ease) + (after.items[0]?.value || 0) * ease);
   ctx.textBaseline = 'middle';
-  ctx.fillStyle = '#56705a'; ctx.font = `${mobile ? 8 : 10 * scale}px ui-monospace, monospace`; ctx.textAlign = 'left';
-  ctx.fillText(source === 'demo' ? 'SAMPLE LISTENING HISTORY' : 'YOUR LISTENING HISTORY', 12 * scale, 22 * scale);
-  ctx.fillStyle = '#234a33'; ctx.font = `600 ${mobile ? 19 : 25 * scale}px system-ui`; ctx.textAlign = 'right';
+  ctx.fillStyle = palette.muted; ctx.font = `${mobile ? 11 : 13 * scale}px system-ui`; ctx.textAlign = 'left';
+  ctx.fillText(source === 'demo' ? 'Demo history' : 'Listening history', 12 * scale, 22 * scale);
+  ctx.fillStyle = palette.text; ctx.font = `500 ${mobile ? 18 : 23 * scale}px system-ui`; ctx.textAlign = 'right';
   ctx.fillText(monthFormat.format(before.time + (after.time - before.time) * fraction), width - 12 * scale, 24 * scale);
-  ctx.strokeStyle = '#d9e1d3'; ctx.lineWidth = 1;
+  ctx.strokeStyle = palette.grid; ctx.lineWidth = 1;
   for (let tick = 0; tick <= 4; tick++) {
     const x = left + available * tick / 4;
     ctx.beginPath(); ctx.moveTo(x, top - 7); ctx.lineTo(x, height - bottom + 2); ctx.stroke();
-    if (tick) { ctx.font = `${mobile ? 8 : 10 * scale}px ui-monospace, monospace`; ctx.fillStyle = '#74856c'; ctx.textAlign = 'center'; ctx.fillText(formatValue(max * tick / 4), x, height - 9 * scale); }
+    if (tick) { ctx.font = `${mobile ? 10 : 12 * scale}px system-ui`; ctx.fillStyle = palette.muted; ctx.textAlign = 'center'; ctx.fillText(formatValue(max * tick / 4), x, height - 9 * scale); }
   }
   ctx.save(); ctx.beginPath(); ctx.rect(0, top - 2, width, height - top - bottom + 3); ctx.clip();
   for (const id of ids) {
@@ -119,9 +149,9 @@ function draw(target, position) {
     if (value < .001) continue;
     const y = top + rank * row, barHeight = row * .69;
     ctx.fillStyle = color(id); ctx.beginPath(); ctx.roundRect(left, y + row * .1, Math.max(1, available * value / max), barHeight, 3 * scale); ctx.fill();
-    ctx.textAlign = 'right'; ctx.fillStyle = '#23392b'; ctx.font = `500 ${mobile ? 11 : 13 * scale}px system-ui`;
+    ctx.textAlign = 'right'; ctx.fillStyle = palette.text; ctx.font = `500 ${mobile ? 12 : 14 * scale}px system-ui`;
     ctx.fillText(shorten(ctx, (first || second).name, labelWidth - 19 * scale), left - 10 * scale, y + row * .45);
-    ctx.textAlign = 'left'; ctx.fillStyle = '#3e5a41'; ctx.font = `${mobile ? 9 : 11 * scale}px ui-monospace, monospace`;
+    ctx.textAlign = 'left'; ctx.fillStyle = palette.label; ctx.font = `${mobile ? 11 : 12 * scale}px system-ui`;
     ctx.fillText(formatValue(value), left + available * value / max + 6 * scale, y + row * .45);
   }
   ctx.restore();
@@ -217,40 +247,76 @@ async function importFiles(files) {
   } catch (error) { $('import-report').textContent = error.message; notify(error.message, true); }
   finally { worker?.terminate(); $('browse').disabled = false; $('browse').textContent = 'Choose JSON files'; $('files').value = ''; }
 }
+function renderSpotify() {
+  const { current, previous } = snapshotPair(snapshots, $('time-range').value);
+  updateConnection();
+  $('spotify-title').textContent = dimension === 'tracks' ? 'Top tracks' : 'Top artists';
+  $('refresh').disabled = spotifyLoading || !isConnected();
+  $('time-range').disabled = spotifyLoading;
+  $('summary-stats').hidden = !current;
+  $('summary-stats').dataset.source = 'spotify';
+  if (current) {
+    $('stat-label-one').textContent = 'Top artist';
+    $('minutes').textContent = current.artists[0]?.name || 'No artists yet';
+    $('stat-unit-one').textContent = current.artists.length + ' ranked artists';
+    $('stat-label-two').textContent = 'Top track';
+    $('artists').textContent = current.tracks[0]?.name || 'No tracks yet';
+    $('stat-unit-two').textContent = current.tracks[0]?.artist || 'No artist available';
+    $('stat-label-three').textContent = 'Updated';
+    $('period').textContent = dayFormat.format(Date.parse(current.date));
+    $('event-count').textContent = windowLabels[current.timeRange];
+  }
+  const rows = rankingRows(current, previous, dimension);
+  $('spotify-ranking').replaceChildren(...rows.map(item => {
+    const li = document.createElement('li'); li.className = 'ranking-row';
+    const rank = document.createElement('span'); rank.className = 'rank-number'; rank.textContent = String(item.rank).padStart(2, '0');
+    const nameGroup = document.createElement('div');
+    const validUrl = typeof item.url === 'string' && item.url.startsWith('https://open.spotify.com/');
+    const name = document.createElement(validUrl ? 'a' : 'span'); name.className = 'rank-name'; name.textContent = item.name;
+    if (validUrl) { name.href = item.url; name.target = '_blank'; name.rel = 'noopener noreferrer'; }
+    nameGroup.append(name);
+    if (item.artist) { const detail = document.createElement('span'); detail.className = 'rank-detail'; detail.textContent = item.artist; nameGroup.append(detail); }
+    const movement = document.createElement('span'); movement.className = 'rank-change';
+    if (item.change === 'new') { movement.textContent = 'New to list'; }
+    else if (item.change > 0) { movement.textContent = 'Up ' + item.change; movement.classList.add('up'); }
+    else if (item.change < 0) { movement.textContent = 'Down ' + Math.abs(item.change); }
+    else if (item.change === 0) { movement.textContent = 'No change'; }
+    li.append(rank, nameGroup, movement); return li;
+  }));
+  $('spotify-empty').hidden = rows.length > 0;
+  $('spotify-empty').querySelector('h3').textContent = spotifyLoading ? 'Loading rankings' : current ? 'No rankings for this window' : 'No rankings yet';
+  $('spotify-empty').querySelector('p').textContent = isConnected() ? 'Your Spotify account is connected. Choose another window or refresh your rankings.' : 'Connect your account to see your top artists and tracks.';
+  $('connect-empty').hidden = isConnected();
+  $('spotify-status').textContent = spotifyLoading ? 'Updating from Spotify…' : current ? (isConnected() ? 'Updated ' : 'Saved ') + dayFormat.format(Date.parse(current.date)) + ' · ' + windowLabels[current.timeRange] : isConnected() ? 'Choose a window to load your rankings.' : 'Connect Spotify to load your rankings.';
+  const count = snapshots.filter(s => s.timeRange === $('time-range').value).length;
+  $('snapshot-info').textContent = current ? (previous ? 'Changes since ' + dayFormat.format(Date.parse(previous.date)) + '. ' : '') + count + ' daily snapshot' + (count === 1 ? '' : 's') + ' available. Spotify supplies ranks; import JSON for listening totals and historical animations.' : 'Spotify supplies rankings. Import JSON for listening totals and historical animations.';
+}
 function openConnect() { $('connected-actions').hidden = !isConnected(); $('setup-details').open = !isConnected(); $('redirect').textContent = redirectUri(); open('connect-dialog'); }
 async function refreshSpotify() {
-  $('refresh').disabled = true; $('time-range').disabled = true; $('spotify-status').textContent = 'Loading your Spotify rankings…';
-  $('spotify-artists').replaceChildren(); $('spotify-tracks').replaceChildren(); $('snapshot-info').textContent = '';
+  if (spotifyLoading || !isConnected()) return;
+  spotifyLoading = true; if (source === 'spotify') renderSpotify();
+  const timeRange = $('time-range').value;
+  let failure = '';
   try {
-    const snapshot = await captureRankings($('time-range').value);
-    for (const [key, list] of [['artists', 'spotify-artists'], ['tracks', 'spotify-tracks']]) {
-      $(list).replaceChildren(...snapshot[key].slice(0, 20).map(item => {
-        const li = document.createElement('li');
-        // Only link to Spotify's own content pages, even if a response is malformed.
-        const validUrl = typeof item.url === 'string' && item.url.startsWith('https://open.spotify.com/');
-        const title = document.createElement(validUrl ? 'a' : 'span'); title.textContent = item.name;
-        if (validUrl) { title.href = item.url; title.target = '_blank'; title.rel = 'noopener noreferrer'; }
-        li.append(title);
-        if (item.artist) { const small = document.createElement('small'); small.textContent = item.artist; li.append(small); }
-        return li;
-      }));
-    }
-    const saved = JSON.parse(localStorage.getItem('wg-snapshots') || '[]').filter(s => s.timeRange === snapshot.timeRange);
-    $('spotify-status').textContent = snapshot.artists.length || snapshot.tracks.length ? 'Updated ' + dayFormat.format(Date.now()) : 'Spotify has no top items for this window yet.';
-    $('snapshot-info').textContent = `${saved.length} daily snapshot${saved.length === 1 ? '' : 's'} saved for this window, on this device. Spotify supplies ranks, not listening counts. Import JSON to create a historical race.`;
-  } catch (error) { $('spotify-status').textContent = error.message; }
-  finally { $('refresh').disabled = false; $('time-range').disabled = false; }
+    const snapshot = await captureRankings(timeRange);
+    snapshots = [...snapshots.filter(s => !(s.date.slice(0, 10) === snapshot.date.slice(0, 10) && s.timeRange === timeRange)), snapshot].slice(-365);
+    if (!snapshot.savedLocally) notify('Rankings loaded for this session. Browser storage is unavailable, so this snapshot could not be saved.');
+  } catch (error) { failure = error.message; }
+  finally {
+    spotifyLoading = false;
+    if (source === 'spotify') { renderSpotify(); if (failure) $('spotify-status').textContent = failure + (snapshotPair(snapshots, timeRange).current ? ' Showing your saved rankings.' : ''); }
+  }
 }
-function openSpotify() { close('connect-dialog'); open('spotify-dialog'); refreshSpotify(); }
-for (const id of ['connect-side', 'connect-bottom']) $(id).onclick = openConnect;
-for (const id of ['import-side', 'import-top']) $(id).onclick = () => open('import-dialog');
-for (const id of ['import-instead', 'spotify-import']) $(id).onclick = () => { close('connect-dialog'); close('spotify-dialog'); open('import-dialog'); };
-$('demo').onclick = () => { useSource('demo'); notify('Showing synthetic sample data. Import your own files or connect Spotify when you’re ready.'); };
-$('source-status').onclick = () => source === 'demo' && savedEvents.length ? useSource('import') : open('import-dialog');
+function openSpotify() { close('connect-dialog'); useSource('spotify'); }
+for (const id of ['connect-top', 'connect-empty']) $(id).onclick = openConnect;
+$('import-top').onclick = () => open('import-dialog');
+for (const id of ['import-instead', 'spotify-import']) $(id).onclick = () => { close('connect-dialog'); open('import-dialog'); };
+$('data-source').onchange = event => {
+  if (event.target.value === 'import' && !savedEvents.length) { $('data-source').value = source; open('import-dialog'); return; }
+  useSource(event.target.value);
+};
 for (const button of document.querySelectorAll('[data-dimension]')) button.onclick = () => {
-  dimension = button.dataset.dimension;
-  for (const item of document.querySelectorAll('[data-dimension]')) { const active = item === button; item.classList.toggle('active', active); item.setAttribute('aria-pressed', active); }
-  update();
+  dimension = button.dataset.dimension; updateTabs(); update();
 };
 for (const next of ['minutes', 'plays']) $('metric-' + next).onclick = () => {
   metric = next;
@@ -262,29 +328,29 @@ $('scrubber').oninput = event => { stop(); setProgress(Number(event.target.value
 $('play').onclick = () => { if (playing) { stop(); renderTable(); return; } if (progress >= 1) setProgress(0); playing = true; lastTick = performance.now(); $('play').textContent = 'Ⅱ'; $('play').setAttribute('aria-label', 'Pause animation'); animation = requestAnimationFrame(tick); };
 document.addEventListener('visibilitychange', () => { if (document.hidden && playing) { stop(); renderTable(); } });
 new ResizeObserver(paint).observe(canvas);
+$('theme').value = document.documentElement.dataset.theme;
+$('theme').onchange = event => { document.documentElement.dataset.theme = event.target.value; try { localStorage.setItem('wg-theme', event.target.value); } catch {} paint(); };
 $('export').onclick = exportVideo;
 $('download-csv').onclick = () => {
-  // Neutralize spreadsheet formulas in user-controlled labels.
   const quote = value => '"' + String(/^[=+@\-\t\r]/.test(String(value)) ? "'" + value : value).replace(/"/g, '""') + '"';
   const lines = [['date_utc', 'rank', 'name', metric].map(quote).join(',')];
   for (const frame of frames) frame.items.slice(0, 20).forEach((item, i) => lines.push([utcDate(frame.time), i + 1, item.name, item.value.toFixed(metric === 'plays' && dimension !== 'genres' ? 0 : 3)].map(quote).join(',')));
-  download(new Blob([lines.join('\r\n')], { type: 'text/csv;charset=utf-8' }), `wrapped-graphed-${dimension}.csv`);
+  download(new Blob([lines.join('\r\n')], { type: 'text/csv;charset=utf-8' }), 'wrapped-graphed-' + dimension + '.csv');
 };
 $('browse').onclick = () => $('files').click();
 $('files').onchange = event => importFiles(event.target.files);
 $('drop-zone').ondragover = event => { event.preventDefault(); $('drop-zone').classList.add('dragover'); };
 $('drop-zone').ondragleave = () => $('drop-zone').classList.remove('dragover');
 $('drop-zone').ondrop = event => { event.preventDefault(); $('drop-zone').classList.remove('dragover'); if (!$('browse').disabled) importFiles(event.dataTransfer.files); };
-$('genre-map').onclick = () => { $('genre-info').textContent = `${Object.keys(userGenres).length} artist mappings saved. Demo data uses its own example mapping.`; open('genre-dialog'); };
+$('genre-map').onclick = () => { $('genre-info').textContent = Object.keys(userGenres).length + ' artist mappings saved. Demo history uses its own example mapping.'; open('genre-dialog'); };
 $('choose-genres').onclick = () => $('genre-file').click();
 $('genre-file').onchange = async event => {
   try {
     const file = event.target.files[0]; if (!file) return;
     if (file.size > 5 * 1024 * 1024) throw new Error('Genre mapping files must be under 5 MB.');
-    const parsed = validateGenreMap(JSON.parse(await file.text()));
-    userGenres = parsed;
+    userGenres = validateGenreMap(JSON.parse(await file.text()));
     let persisted = false; try { if (db) { await dbWrite('genres', userGenres); persisted = true; } } catch {}
-    close('genre-dialog'); update(); notify(`${Object.keys(userGenres).length} artist genre mappings loaded.${persisted ? '' : ' Session only: local storage unavailable.'}`);
+    close('genre-dialog'); update(); notify(Object.keys(userGenres).length + ' artist genre mappings loaded.' + (persisted ? '' : ' Session only: local storage unavailable.'));
   } catch (error) { notify('Genre mapping: ' + error.message, true); }
   finally { $('genre-file').value = ''; }
 };
@@ -297,19 +363,27 @@ $('authorize').onclick = async () => {
 $('copy-redirect').onclick = async () => { try { await navigator.clipboard.writeText(redirectUri()); $('copy-redirect').textContent = 'Copied'; } catch { $('copy-redirect').textContent = 'Select and copy the URI above'; } };
 $('favorites').onclick = openSpotify;
 $('refresh').onclick = refreshSpotify;
-$('time-range').onchange = refreshSpotify;
-$('disconnect').onclick = () => { disconnect(); $('spotify-artists').replaceChildren(); $('spotify-tracks').replaceChildren(); $('snapshot-info').textContent = ''; close('connect-dialog'); notify('Spotify disconnected. Saved ranking snapshots and session tokens were deleted.'); };
-for (const id of ['clear', 'clear-footer']) $(id).onclick = () => open('clear-dialog');
+$('time-range').onchange = () => { try { localStorage.setItem('wg-window', $('time-range').value); } catch {} renderSpotify(); if (isConnected()) refreshSpotify(); };
+$('disconnect').onclick = () => {
+  disconnect(); snapshots = []; close('connect-dialog'); updateConnection();
+  if (source === 'spotify') renderSpotify();
+  notify('Spotify disconnected. Saved ranking snapshots and session tokens were deleted.');
+};
+$('clear-footer').onclick = () => open('clear-dialog');
 $('confirm-clear').onclick = async () => {
   try {
     if (db) await new Promise((resolve, reject) => { const tx = db.transaction('data', 'readwrite'); tx.objectStore('data').clear(); tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); tx.onabort = () => reject(tx.error); });
-    disconnect(); localStorage.removeItem('wg-client-id'); $('client-id').value = ''; savedEvents = []; userGenres = {};
-    $('spotify-artists').replaceChildren(); $('spotify-tracks').replaceChildren(); $('snapshot-info').textContent = ''; $('import-report').replaceChildren(); $('import-report').hidden = true;
-    close('clear-dialog'); useSource('demo'); notify('Saved history, genre mappings, Spotify tokens, and ranking snapshots cleared. Showing the demo.');
+    disconnect(); localStorage.removeItem('wg-client-id'); localStorage.removeItem('wg-source'); localStorage.removeItem('wg-window'); $('client-id').value = ''; $('time-range').value = 'short_term'; savedEvents = []; userGenres = {}; snapshots = [];
+    $('import-report').replaceChildren(); $('import-report').hidden = true;
+    close('clear-dialog'); useSource('spotify', { refresh: false, remember: false }); notify('Saved listening data and Spotify connection cleared.');
   } catch { close('clear-dialog'); notify('Could not clear browser storage. Use your browser’s site-data settings to remove it.', true); }
 };
-useSource('demo');
-try { db = await openDatabase(); savedEvents = await dbRead('events') || []; userGenres = await dbRead('genres') || {}; if (savedEvents.length) useSource('import'); }
+useSource('spotify', { refresh: false, remember: false });
+try { db = await openDatabase(); savedEvents = await dbRead('events') || []; userGenres = await dbRead('genres') || {}; }
 catch (error) { notify(error.message, true); }
-try { if (await finishAuthorization()) { notify('Spotify connected. Your current rankings are ready to explore.'); openSpotify(); } }
+try {
+  const justConnected = await finishAuthorization();
+  let preferred; try { preferred = localStorage.getItem('wg-source'); } catch {}
+  useSource(justConnected ? 'spotify' : chooseSource({ connected: isConnected(), hasSnapshot: snapshots.length > 0, hasHistory: savedEvents.length > 0, preferred }), { remember: justConnected });
+}
 catch (error) { notify(error.message, true); openConnect(); $('auth-error').textContent = error.message; $('auth-error').hidden = false; }
