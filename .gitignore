@@ -4,3 +4,10 @@ node_modules/
 !.env.example
 .sites-local/
 artifacts/
+.playwright-mcp/
+*.tar.gz
+data/
+spotify-data/
+StreamingHistory*.json
+Streaming_History_*.json
+endsong*.json

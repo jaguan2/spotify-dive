@@ -1,6 +1,6 @@
-# Wrapped Graphed
+# Spotify Dive
 
-A dependency-free browser app for exploring listening changes and exporting animated bar chart races. Connect Spotify for current top-item rankings, or import Spotify listening-history JSON for historical artists, tracks, and genre charts.
+Spotify Dive is the source for Wrapped Graphed, a dependency-free browser app for exploring listening changes with line charts and animated bar chart races. Connect Spotify for current top-item rankings, or import Spotify listening-history JSON for historical artists, tracks, and genre charts.
 
 The main page shows connected Spotify rankings automatically after login, including the actual top artist, top track, and selected ranking window. Saved snapshots are shown on reload even when the tab's Spotify session has ended; reconnect to refresh them. Artists and tracks share the same main view, with position changes shown when a prior day's snapshot exists. Listening minutes and play counts appear only for imported or explicitly selected demo history. The Data source selector switches among Spotify, imported history, and the labeled demo.
 
@@ -17,7 +17,7 @@ For Spotify, choose Line chart instead of Ranked list to see the latest top five
 Requires Node.js 20 or later. No package installation or build step is needed.
 
 ```sh
-cd wrapped-graphed
+cd spotify-dive
 npm start
 ```
 
