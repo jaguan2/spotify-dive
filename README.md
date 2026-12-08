@@ -6,6 +6,12 @@ The main page shows connected Spotify rankings automatically after login, includ
 
 Appearance has light and dark options, saved on this device. The initial theme follows the system preference. Both the chart and its video export use the selected theme. The interface uses a plain text title without a logo icon.
 
+## Line charts
+
+Use **Chart format** to switch views. Imported and demo history open in Line chart format, with Bar race still available. Lines show the five artists, tracks, or genres with the highest peak values in the selected range, using the same minutes/plays, date, rolling/cumulative, and private-session filters. Click a legend name to hide or show a series. Point at the chart, or focus it and press Left/Right, to inspect values by date. Line-chart videos include a legend; line CSV exports the visible series, including zero-listening frames.
+
+For Spotify, choose Line chart instead of Ranked list to see the latest top five move through saved daily rankings in the selected window. Rank one is at the top. Actual snapshot dates set the horizontal positions; only the latest observation per UTC day is used, and different ranking windows are never mixed. Missing items leave gaps rather than receiving an invented rank. A single saved day displays points and explains that more daily snapshots are needed for a trend. The line chart has a data table. This does not fetch past days that were never recorded. Chart-format preferences are saved separately for Spotify and listening history.
+
 ## Run locally
 
 Requires Node.js 20 or later. No package installation or build step is needed.
@@ -58,7 +64,7 @@ These are user-provided classifications, not Spotify Wrapped genres. Listening i
 
 ## Video and data export
 
-Export video records the chart locally at 1440 × 820 using canvas and MediaRecorder, producing WebM at the selected 15/30/60-second duration. Chrome or Edge is recommended. Keep the tab visible during recording. This version does not export MP4 or add music. CSV exports top-20 frame rankings; user-controlled labels are escaped for spreadsheet formulas.
+Export video records the chart locally at 1440 × 820 using canvas and MediaRecorder, producing WebM at the selected 15/30/60-second duration. Chrome or Edge is recommended. Keep the tab visible during recording. This version does not export MP4 or add music. CSV exports the visible line series or the top-20 bar-race frame rankings; user-controlled labels are escaped for spreadsheet formulas.
 
 ## Deployment
 

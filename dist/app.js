@@ -1,6 +1,7 @@
 import { makeFrames, demoEvents, DEMO_GENRES, validateGenreMap } from './core.js';
 import { authorize, finishAuthorization, redirectUri, isConnected, disconnect, captureRankings, readSnapshots } from './spotify.js';
 import { chooseSource, snapshotPair, rankingRows, windowLabels, initialWindow } from './view-model.js';
+import { historyLines, rankingLines, nearestTimeIndex, lineGeometry, drawLines, lightLineColors, darkLineColors } from './line-chart.js';
 
 const $ = id => document.getElementById(id);
 const integer = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
@@ -13,6 +14,9 @@ let snapshots = readSnapshots(), spotifyLoading = false;
 let preferredWindow; try { preferredWindow = localStorage.getItem('wg-window'); } catch {}
 $('time-range').value = initialWindow(snapshots, preferredWindow);
 let frames = [], dimension = 'artists', metric = 'minutes', progress = 1, playing = false, lastTick = 0, animation = 0, exporting = false;
+let chartView = 'list', historyModel = historyLines([]), spotifyModel = rankingLines([], 'short_term', 'artists');
+const hiddenHistory = new Set(), hiddenSpotify = new Set();
+let historyFocus = null, spotifyFocus = null;
 const canvas = $('chart');
 const formatValue = value => (value < 10 && (metric === 'minutes' || dimension === 'genres') ? decimal : integer).format(value);
 let db;
@@ -42,6 +46,9 @@ function update() {
     const start = Date.parse($('start').value + 'T00:00:00Z');
     const end = Date.parse($('end').value + 'T23:59:59.999Z');
     frames = makeFrames(events, { dimension, metric, mode: $('mode').value, start, end, genres: source === 'demo' ? DEMO_GENRES : userGenres, includePrivate: $('private').checked });
+    historyModel = historyLines(frames); hiddenHistory.clear(); historyFocus = null;
+    $('history-legend').hidden = chartView !== 'line'; $('history-inspector').hidden = true;
+    renderLegend('history-legend', historyModel, hiddenHistory, paint);
     const selected = selectedEvents();
     $('summary-stats').hidden = false;
     $('summary-stats').dataset.source = source;
@@ -63,6 +70,7 @@ function update() {
       const known = selected.reduce((n, e) => n + (Array.isArray(mapping[e.artist]) && mapping[e.artist].length ? e.ms : 0), 0);
       note = `${source === 'demo' ? 'Demo genre mapping' : 'Your genre mapping'} · ${total ? Math.round(known / total * 100) : 0}% of minutes classified · Split equally · UTC`;
     }
+    if (chartView === 'line') note += ' · Five series with the highest peaks';
     $('chart-note').textContent = note;
     $('table-unit').textContent = metric === 'minutes' ? 'Minutes' : 'Plays';
     $('empty-chart').hidden = frames.some(f => f.items.length);
@@ -72,6 +80,14 @@ function update() {
   } catch (error) { notify(error.message, true); }
 }
 function updateConnection() { $('connect-top').textContent = isConnected() ? 'Spotify connected' : 'Connect Spotify'; }
+function syncChartFormat() {
+  const kind = source === 'spotify' ? 'spotify' : 'history';
+  const choices = kind === 'spotify' ? [['list', 'Ranked list'], ['line', 'Line chart']] : [['line', 'Line chart'], ['bars', 'Bar race']];
+  let preferred; try { preferred = localStorage.getItem('wg-view-' + kind); } catch {}
+  chartView = choices.some(([value]) => value === preferred) ? preferred : choices[0][0];
+  $('chart-view').replaceChildren(...choices.map(([value, text]) => new Option(text, value)));
+  $('chart-view').value = chartView;
+}
 function updateTabs() {
   for (const item of document.querySelectorAll('[data-dimension]')) {
     const active = item.dataset.dimension === dimension;
@@ -83,6 +99,7 @@ function updateTabs() {
 function useSource(next, { refresh = true, remember = true } = {}) {
   stop();
   source = next;
+  syncChartFormat();
   $('data-source').value = source;
   if (remember) { try { localStorage.setItem('wg-source', source); } catch {} }
   $('notice').hidden = true;
@@ -102,6 +119,61 @@ function shorten(ctx, text, max) {
   while (text.length && ctx.measureText(text + '…').width > max) text = text.slice(0, -1);
   return text + '…';
 }
+function chartPalette() {
+  const style = getComputedStyle(document.documentElement);
+  return { background: style.getPropertyValue('--surface').trim(), text: style.getPropertyValue('--text').trim(), muted: style.getPropertyValue('--muted').trim(), grid: style.getPropertyValue('--chart-grid').trim(), label: style.getPropertyValue('--chart-label').trim() };
+}
+function lineColors() { return document.documentElement.dataset.theme === 'dark' ? darkLineColors : lightLineColors; }
+function renderLegend(id, model, hidden, repaint) {
+  $(id).replaceChildren(...model.series.map((series, index) => {
+    const button = document.createElement('button'); button.className = 'legend-button'; button.setAttribute('aria-pressed', !hidden.has(series.id));
+    const swatch = document.createElement('span'); swatch.className = 'legend-swatch'; swatch.style.backgroundColor = lineColors()[index % lineColors().length]; swatch.setAttribute('aria-hidden', 'true');
+    button.append(swatch, document.createTextNode(series.name));
+    button.onclick = () => { if (hidden.has(series.id)) hidden.delete(series.id); else hidden.add(series.id); button.setAttribute('aria-pressed', !hidden.has(series.id)); $('history-inspector').hidden = true; $('spotify-inspector').hidden = true; repaint(); };
+    return button;
+  }));
+}
+function paintSpotify() {
+  const target = $('spotify-chart'), width = target.clientWidth, height = target.clientHeight;
+  if (!width || !height || chartView !== 'line' || source !== 'spotify') return;
+  const ratio = Math.min(devicePixelRatio || 1, 2);
+  if (target.width !== Math.round(width * ratio) || target.height !== Math.round(height * ratio)) { target.width = Math.round(width * ratio); target.height = Math.round(height * ratio); }
+  const ctx = target.getContext('2d'); ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  const palette = chartPalette(); ctx.fillStyle = palette.background; ctx.fillRect(0, 0, width, height);
+  drawLines(ctx, spotifyModel, { width, height, palette, colors: lineColors(), hidden: hiddenSpotify, focusIndex: spotifyFocus, title: 'Rank · 1 is highest' });
+}
+function bindInspector(canvasId, outputId, getModel, hidden, repaint, setFocus) {
+  const target = $(canvasId), output = $(outputId);
+  let selected = null;
+  function inspect(index) {
+    const model = getModel(); if (chartView !== 'line' || !model.times.length) return;
+    selected = Math.max(0, Math.min(model.times.length - 1, index));
+    setFocus(selected); repaint();
+    const date = document.createElement('strong'); date.textContent = dayFormat.format(model.times[selected]);
+    const values = model.series.flatMap((series, i) => {
+      if (hidden.has(series.id)) return [];
+      const value = series.values[selected], span = document.createElement('span');
+      const mark = document.createElement('i'); mark.style.backgroundColor = lineColors()[i % lineColors().length]; mark.setAttribute('aria-hidden', 'true');
+      const text = value === null ? 'Not in saved top list' : model.kind === 'rank' ? 'Rank ' + value : decimal.format(value) + (metric === 'minutes' ? ' min' : ' plays');
+      span.append(mark, document.createTextNode(series.name + ': ' + text)); return [span];
+    });
+    output.replaceChildren(date, ...values); output.hidden = false;
+  }
+  target.onpointermove = event => {
+    const model = getModel(); if (chartView !== 'line' || !model.times.length || playing) return;
+    const bounds = target.getBoundingClientRect(), layout = lineGeometry(model, bounds.width, bounds.height);
+    const fraction = Math.max(0, Math.min(1, (event.clientX - bounds.left - layout.left) / layout.plotWidth));
+    inspect(nearestTimeIndex(model.times, layout.first + (layout.last - layout.first) * fraction));
+  };
+  target.onkeydown = event => {
+    if (chartView !== 'line' || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+    event.preventDefault(); const model = getModel();
+    const current = selected ?? model.times.length - 1;
+    inspect(event.key === 'Home' ? 0 : event.key === 'End' ? model.times.length - 1 : current + (event.key === 'ArrowLeft' ? -1 : 1));
+  };
+  const reset = () => { selected = null; output.hidden = true; setFocus(null); repaint(); };
+  target.onpointerleave = reset; target.onblur = reset;
+}
 function draw(target, position) {
   const ctx = target.getContext('2d');
   const width = target === canvas ? target.clientWidth : 1440;
@@ -110,10 +182,13 @@ function draw(target, position) {
   const ratio = target === canvas ? Math.min(devicePixelRatio || 1, 2) : 1;
   if (target.width !== Math.round(width * ratio) || target.height !== Math.round(height * ratio)) { target.width = Math.round(width * ratio); target.height = Math.round(height * ratio); }
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-  const style = getComputedStyle(document.documentElement);
-  const palette = { background: style.getPropertyValue('--surface').trim(), text: style.getPropertyValue('--text').trim(), muted: style.getPropertyValue('--muted').trim(), grid: style.getPropertyValue('--chart-grid').trim(), label: style.getPropertyValue('--chart-label').trim() };
+  const palette = chartPalette();
   ctx.fillStyle = palette.background; ctx.fillRect(0, 0, width, height);
   if (!frames.length) return;
+  if (chartView === 'line') {
+    drawLines(ctx, historyModel, { width, height, palette, colors: lineColors(), hidden: hiddenHistory, focusIndex: target === canvas ? historyFocus : null, position, scale: target === canvas ? 1 : 1.55, includeLegend: target !== canvas, title: (source === 'demo' ? 'Demo · ' : '') + (metric === 'minutes' ? 'Minutes' : 'Plays') });
+    return;
+  }
   const mobile = width < 500;
   const count = mobile ? 8 : 10;
   const scale = target === canvas ? 1 : 1.55;
@@ -206,7 +281,7 @@ async function exportVideo() {
       }, 1000 / 30);
     });
     recorder.stop(); await finished;
-    download(new Blob(chunks, { type: 'video/webm' }), `wrapped-graphed-${dimension}.webm`);
+    download(new Blob(chunks, { type: 'video/webm' }), `wrapped-graphed-${dimension}-${chartView}.webm`);
     notify('Your WebM video is ready. The chart data and video were created on this device.');
   } catch (error) { notify(error.message, true); }
   finally { clearInterval(timer); if (recorder?.state === 'recording') recorder.stop(); stream?.getTracks().forEach(track => track.stop()); exporting = false; disabled.forEach(([element, wasDisabled]) => { element.disabled = wasDisabled; }); $('export').textContent = 'Export video'; renderTable(); }
@@ -267,6 +342,17 @@ function renderSpotify() {
     $('event-count').textContent = windowLabels[current.timeRange];
   }
   const rows = rankingRows(current, previous, dimension);
+  spotifyModel = rankingLines(snapshots, $('time-range').value, dimension); hiddenSpotify.clear(); spotifyFocus = null;
+  $('spotify-ranking').hidden = chartView === 'line';
+  $('spotify-line-view').hidden = chartView !== 'line' || !rows.length;
+  $('spotify-inspector').hidden = true;
+  $('spotify-line-note').textContent = spotifyModel.times.length < 2 ? 'One saved day. More daily snapshots will show how your rankings change.' : 'Latest top five across ' + spotifyModel.times.length + ' saved days. Gaps mean an item was outside the saved top list.';
+  renderLegend('spotify-legend', spotifyModel, hiddenSpotify, paintSpotify);
+  $('spotify-line-body').replaceChildren(...spotifyModel.times.flatMap((time, index) => spotifyModel.series.map(series => {
+    const row = document.createElement('tr');
+    for (const text of [utcDate(time), series.name, series.values[index] ?? 'Not in saved top list']) { const cell = document.createElement('td'); cell.textContent = text; row.append(cell); }
+    return row;
+  })));
   $('spotify-ranking').replaceChildren(...rows.map(item => {
     const li = document.createElement('li'); li.className = 'ranking-row';
     const rank = document.createElement('span'); rank.className = 'rank-number'; rank.textContent = String(item.rank).padStart(2, '0');
@@ -290,6 +376,7 @@ function renderSpotify() {
   $('spotify-status').textContent = spotifyLoading ? 'Updating from Spotify…' : current ? (isConnected() ? 'Updated ' : 'Saved ') + dayFormat.format(Date.parse(current.date)) + ' · ' + windowLabels[current.timeRange] : isConnected() ? 'Choose a window to load your rankings.' : 'Connect Spotify to load your rankings.';
   const count = snapshots.filter(s => s.timeRange === $('time-range').value).length;
   $('snapshot-info').textContent = current ? (previous ? 'Changes since ' + dayFormat.format(Date.parse(previous.date)) + '. ' : '') + count + ' daily snapshot' + (count === 1 ? '' : 's') + ' available. Spotify supplies ranks; import JSON for listening totals and historical animations.' : 'Spotify supplies rankings. Import JSON for listening totals and historical animations.';
+  paintSpotify();
 }
 function openConnect() { $('connected-actions').hidden = !isConnected(); $('setup-details').open = !isConnected(); $('redirect').textContent = redirectUri(); open('connect-dialog'); }
 async function refreshSpotify() {
@@ -315,6 +402,11 @@ $('data-source').onchange = event => {
   if (event.target.value === 'import' && !savedEvents.length) { $('data-source').value = source; open('import-dialog'); return; }
   useSource(event.target.value);
 };
+$('chart-view').onchange = event => {
+  chartView = event.target.value; stop();
+  try { localStorage.setItem('wg-view-' + (source === 'spotify' ? 'spotify' : 'history'), chartView); } catch {}
+  update();
+};
 for (const button of document.querySelectorAll('[data-dimension]')) button.onclick = () => {
   dimension = button.dataset.dimension; updateTabs(); update();
 };
@@ -328,14 +420,18 @@ $('scrubber').oninput = event => { stop(); setProgress(Number(event.target.value
 $('play').onclick = () => { if (playing) { stop(); renderTable(); return; } if (progress >= 1) setProgress(0); playing = true; lastTick = performance.now(); $('play').textContent = 'Ⅱ'; $('play').setAttribute('aria-label', 'Pause animation'); animation = requestAnimationFrame(tick); };
 document.addEventListener('visibilitychange', () => { if (document.hidden && playing) { stop(); renderTable(); } });
 new ResizeObserver(paint).observe(canvas);
+new ResizeObserver(paintSpotify).observe($('spotify-chart'));
+bindInspector('chart', 'history-inspector', () => historyModel, hiddenHistory, paint, index => { historyFocus = index; });
+bindInspector('spotify-chart', 'spotify-inspector', () => spotifyModel, hiddenSpotify, paintSpotify, index => { spotifyFocus = index; });
 $('theme').value = document.documentElement.dataset.theme;
-$('theme').onchange = event => { document.documentElement.dataset.theme = event.target.value; try { localStorage.setItem('wg-theme', event.target.value); } catch {} paint(); };
+$('theme').onchange = event => { document.documentElement.dataset.theme = event.target.value; try { localStorage.setItem('wg-theme', event.target.value); } catch {} renderLegend('history-legend', historyModel, hiddenHistory, paint); renderLegend('spotify-legend', spotifyModel, hiddenSpotify, paintSpotify); paint(); paintSpotify(); };
 $('export').onclick = exportVideo;
 $('download-csv').onclick = () => {
   const quote = value => '"' + String(/^[=+@\-\t\r]/.test(String(value)) ? "'" + value : value).replace(/"/g, '""') + '"';
-  const lines = [['date_utc', 'rank', 'name', metric].map(quote).join(',')];
-  for (const frame of frames) frame.items.slice(0, 20).forEach((item, i) => lines.push([utcDate(frame.time), i + 1, item.name, item.value.toFixed(metric === 'plays' && dimension !== 'genres' ? 0 : 3)].map(quote).join(',')));
-  download(new Blob([lines.join('\r\n')], { type: 'text/csv;charset=utf-8' }), 'wrapped-graphed-' + dimension + '.csv');
+  const lines = [(chartView === 'line' ? ['date_utc', 'name', metric] : ['date_utc', 'rank', 'name', metric]).map(quote).join(',')];
+  if (chartView === 'line') historyModel.times.forEach((time, index) => historyModel.series.filter(series => !hiddenHistory.has(series.id)).forEach(series => lines.push([utcDate(time), series.name, series.values[index].toFixed(metric === 'plays' && dimension !== 'genres' ? 0 : 3)].map(quote).join(','))));
+  else for (const frame of frames) frame.items.slice(0, 20).forEach((item, i) => lines.push([utcDate(frame.time), i + 1, item.name, item.value.toFixed(metric === 'plays' && dimension !== 'genres' ? 0 : 3)].map(quote).join(',')));
+  download(new Blob([lines.join('\r\n')], { type: 'text/csv;charset=utf-8' }), 'wrapped-graphed-' + dimension + '-' + chartView + '.csv');
 };
 $('browse').onclick = () => $('files').click();
 $('files').onchange = event => importFiles(event.target.files);
