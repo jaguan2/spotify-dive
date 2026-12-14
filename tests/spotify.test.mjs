@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { webcrypto } from 'node:crypto';
-import { validateCallback, authorize, finishAuthorization, api, disconnect, readSnapshots, captureRankings } from '../dist/spotify.js';
+import { validateCallback, authorize, finishAuthorization, api, disconnect, readSnapshots, captureRankings, cancelSpotifyRequests, isSpotifyCancellation } from '../dist/spotify.js';
 const clientId = 'a'.repeat(32);
 class Storage { data = new Map(); getItem(k) { return this.data.get(k) ?? null; } setItem(k, v) { this.data.set(k, String(v)); } removeItem(k) { this.data.delete(k); } }
 function browser() {
@@ -68,4 +68,76 @@ test('fresh Spotify data remains available when persistent storage cannot save t
   localStorage.setItem = () => { throw new Error('Storage full'); };
   const result = await captureRankings('short_term');
   assert.equal(result.timeRange, 'short_term'); assert.equal(result.savedLocally, false); assert.deepEqual(result.artists, []);
+});
+
+
+test('disconnect aborts pending rankings and stale responses cannot restore cleared snapshots', async () => {
+  browser();
+  sessionStorage.setItem('wg-token', JSON.stringify({ access_token: 'test', expires: Date.now() + 3600000 }));
+  const pending = [];
+  globalThis.fetch = (url, options) => new Promise(resolve => pending.push({ resolve, signal: options.signal }));
+  const result = captureRankings('short_term');
+  const rejected = assert.rejects(result, error => isSpotifyCancellation(error));
+  assert.equal(pending.length, 2);
+  disconnect();
+  assert.ok(pending.every(request => request.signal.aborted));
+  // Simulate a transport that still resolves after cancellation.
+  pending.forEach(request => request.resolve({ ok: true, json: async () => ({ items: [] }) }));
+  await rejected;
+  assert.equal(sessionStorage.getItem('wg-token'), null);
+  assert.equal(localStorage.getItem('wg-snapshots'), null);
+});
+
+test('cancelled token refresh cannot restore tokens or clear a newer shared refresh', async () => {
+  browser(); cancelSpotifyRequests();
+  const expired = refreshToken => ({ access_token: 'expired', refresh_token: refreshToken, clientId, expires: 0 });
+  sessionStorage.setItem('wg-token', JSON.stringify(expired('old-refresh')));
+  const refreshes = [];
+  globalThis.fetch = async (url, options) => {
+    if (url.includes('/api/token')) return new Promise(resolve => refreshes.push({ resolve, signal: options.signal }));
+    assert.equal(options.headers.Authorization, 'Bearer new-token');
+    return { ok: true, json: async () => ({ items: [] }) };
+  };
+  const oldRequest = api('me/top/artists');
+  const oldRejected = assert.rejects(oldRequest, error => isSpotifyCancellation(error));
+  disconnect();
+  assert.equal(refreshes[0].signal.aborted, true);
+  sessionStorage.setItem('wg-token', JSON.stringify(expired('new-refresh')));
+  const newRequest = api('me/top/artists');
+  refreshes[0].resolve({ ok: true, json: async () => ({ access_token: 'old-token', expires_in: 3600 }) });
+  await oldRejected;
+  assert.equal(JSON.parse(sessionStorage.getItem('wg-token')).refresh_token, 'new-refresh');
+  const companionRequest = api('me/top/tracks');
+  assert.equal(refreshes.length, 2, 'the companion must share the new refresh');
+  refreshes[1].resolve({ ok: true, json: async () => ({ access_token: 'new-token', expires_in: 3600 }) });
+  await Promise.all([newRequest, companionRequest]);
+  assert.equal(JSON.parse(sessionStorage.getItem('wg-token')).access_token, 'new-token');
+});
+
+test('disconnect during callback token exchange prevents a late sign-in from restoring the session', async () => {
+  browser();
+  sessionStorage.setItem('wg-pending', JSON.stringify({ state: 'right', created: Date.now(), redirect: 'http://127.0.0.1:4173/', clientId, verifier: 'test' }));
+  location.search = '?code=valid&state=right';
+  let resolveToken;
+  globalThis.fetch = () => new Promise(resolve => { resolveToken = resolve; });
+  const result = finishAuthorization();
+  const rejected = assert.rejects(result, error => isSpotifyCancellation(error));
+  disconnect();
+  resolveToken({ ok: true, json: async () => ({ access_token: 'late-token', expires_in: 3600 }) });
+  await rejected;
+  assert.equal(sessionStorage.getItem('wg-token'), null);
+});
+
+test('invalidation guards response parsing even after network completion', async () => {
+  browser(); cancelSpotifyRequests();
+  sessionStorage.setItem('wg-token', JSON.stringify({ access_token: 'test', expires: Date.now() + 3600000 }));
+  let startParsing, finishParsing;
+  const parsing = new Promise(resolve => { startParsing = resolve; });
+  globalThis.fetch = async () => ({ ok: true, json: () => { startParsing(); return new Promise(resolve => { finishParsing = resolve; }); } });
+  const result = api('me/top/artists');
+  const rejected = assert.rejects(result, error => isSpotifyCancellation(error));
+  await parsing;
+  cancelSpotifyRequests();
+  finishParsing({ items: [] });
+  await rejected;
 });

@@ -52,13 +52,19 @@ export function makeFrames(events, { dimension = 'artists', metric = 'minutes', 
   const until = end ?? events.at(-1).time;
   if (from > until) throw new Error('The start date must be before the end date.');
   const selected = events.filter(e => e.time >= from && e.time <= until && (includePrivate || !e.private));
+
   const dates = [from];
-  let month = new Date(from);
-  month = Date.UTC(month.getUTCFullYear(), month.getUTCMonth() + 1, 1) - 1;
-  while (month < until && dates.length < 1200) {
-    if (month > from) dates.push(month);
-    const d = new Date(month + 1);
-    month = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1) - 1;
+  if (until - from <= 93 * 86400000) {
+    let boundary = Math.floor(from / 86400000) * 86400000 + 86400000 - 1;
+    while (boundary < until) { if (boundary > from) dates.push(boundary); boundary += 86400000; }
+  } else {
+    const first = new Date(from);
+    let boundary = Date.UTC(first.getUTCFullYear(), first.getUTCMonth() + 1, 1) - 1;
+    while (boundary < until && dates.length < 1200) {
+      if (boundary > from) dates.push(boundary);
+      const next = new Date(boundary + 1);
+      boundary = Date.UTC(next.getUTCFullYear(), next.getUTCMonth() + 1, 1) - 1;
+    }
   }
   if (until > from) dates.push(until);
   let right = 0, left = 0;

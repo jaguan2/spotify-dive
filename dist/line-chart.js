@@ -43,12 +43,14 @@ export function lineGeometry(model, width, height, { scale = 1, includeLegend = 
 const number = new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 });
 const month = new Intl.DateTimeFormat('en-US', { month: 'short', year: '2-digit', timeZone: 'UTC' });
 const day = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
-function fit(ctx, text, width) { while (text.length && ctx.measureText(text).width > width) text = text.slice(0, -2) + '…'; return text; }
+const clock = new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit', second: '2-digit', timeZone: 'UTC' });
+function fit(ctx, text, width) { if (ctx.measureText(text).width <= width) return text; while (text.length && ctx.measureText(text + '…').width > width) text = text.slice(0, -1); return text ? text + '…' : ''; }
 function niceMax(value) { if (!value) return 1; const step = 10 ** Math.floor(Math.log10(value)); return ([1, 2, 5, 10].find(n => n * step >= value) || 10) * step; }
 
 export function drawLines(ctx, model, { width, height, palette, colors, position = 1, hidden = new Set(), focusIndex = null, title = '', scale = 1, includeLegend = false }) {
   const geometry = lineGeometry(model, width, height, { scale, includeLegend });
   const { left, top, bottom, plotWidth, plotHeight, first, last } = geometry;
+  const dateLabel = last - first < 86400000 && model.times.length > 1 ? clock : model.kind === 'rank' || last - first <= 93 * 86400000 ? day : month;
   if (!model.times.length) return geometry;
   const shown = model.series.map((series, i) => ({ ...series, color: colors[i % colors.length] })).filter(series => !hidden.has(series.id));
   const maximum = Math.max(model.kind === 'rank' ? 2 : 0, ...shown.flatMap(series => series.values.filter(value => value !== null)));
@@ -60,7 +62,7 @@ export function drawLines(ctx, model, { width, height, palette, colors, position
   ctx.textBaseline = 'middle'; ctx.textAlign = 'left'; ctx.fillStyle = palette.muted; ctx.font = (12 * scale) + 'px system-ui';
   ctx.fillText(title, 12 * scale, 23 * scale);
   ctx.textAlign = 'right'; ctx.fillStyle = palette.text; ctx.font = '500 ' + (width < 500 ? 16 : 21 * scale) + 'px system-ui';
-  ctx.fillText((model.kind === 'rank' ? day : month).format(until), width - 12 * scale, 23 * scale);
+  ctx.fillText(dateLabel.format(until), width - 12 * scale, 23 * scale);
   const ticks = model.kind === 'rank' ? [...new Set(Array.from({ length: 5 }, (_, i) => Math.round(1 + (upper - 1) * i / 4)))] : Array.from({ length: 5 }, (_, i) => upper * i / 4);
   ctx.lineWidth = 1; ctx.font = (12 * scale) + 'px system-ui';
   for (const value of ticks) {
@@ -72,7 +74,7 @@ export function drawLines(ctx, model, { width, height, palette, colors, position
   for (const index of timeIndices) {
     const x = toX(model.times[index]); ctx.fillStyle = palette.muted;
     ctx.textAlign = index === 0 && model.times.length > 1 ? 'left' : index === model.times.length - 1 && model.times.length > 1 ? 'right' : 'center';
-    ctx.fillText((model.kind === 'rank' ? day : month).format(model.times[index]), x, bottom + 24 * scale);
+    ctx.fillText(dateLabel.format(model.times[index]), x, bottom + 24 * scale);
   }
   ctx.save(); ctx.beginPath(); ctx.rect(left - 5 * scale, top - 5 * scale, Math.max(1, cutoffX - left + 10 * scale), plotHeight + 10 * scale); ctx.clip();
   for (const series of shown) {

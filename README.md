@@ -1,6 +1,6 @@
 # Spotify Dive
 
-Explore how your top artists, tracks, and genres change over time with line charts and animated bar chart races. Connect Spotify to save daily artist and track rankings, or import Spotify listening-history JSON to chart past listening. Genre charts use an artist-to-genre mapping you provide.
+Explore your most played music, active listening hours and weekdays, genre breakdowns, and changes over time with line charts and animated bar chart races. Connect Spotify to save daily artist and track rankings, or import Spotify listening-history JSON to chart past listening. Add your own genre labels in the app. Listening data stays in your browser.
 
 ## Tech stack
 
